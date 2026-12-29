@@ -23,4 +23,4 @@ pub use layout::{
     layout_text_with_collection,
     TextLayout,
 };
-pub use shaping::TextDirection;
+pub use bidi::TextDirection;

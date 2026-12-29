@@ -295,7 +295,7 @@ pub fn draw_circle(
         }
     }
 }
-
+/*
 pub fn draw_filled_circle(
     canvas: &mut Canvas,
     cx: i32,
@@ -329,7 +329,39 @@ pub fn draw_filled_circle(
         }
     }
 }
+*/
+pub fn draw_filled_circle(
+    canvas: &mut Canvas,
+    cx: i32,
+    cy: i32,
+    radius: i32,
+    color: Color,
+) {
+    if radius < 0 {
+        return;
+    }
 
+    let r = radius as i64;
+    let r2 = r * r;
+
+    let start_y = (-r).max(-(cy as i64));
+
+    let end_y = r.min(
+        canvas.height() as i64 - 1 - cy as i64
+    );
+
+    for y in start_y..=end_y {
+        let extent = ((r2 - y * y) as f64)
+            .sqrt() as i64;
+
+        canvas.fill_span(
+            cy as i64 + y,
+            cx as i64 - extent,
+            cx as i64 + extent + 1,
+            color,
+        );
+    }
+}
 // ============================================================
 // ELLIPSE
 // ============================================================

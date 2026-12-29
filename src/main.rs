@@ -1,4 +1,4 @@
-mod models;
+/*mod models;
 mod backend;
 mod renderer;
 mod engine;
@@ -14,7 +14,7 @@ use crate::renderer::Surface;
 use crate::renderer::Transform2D;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-     let font = Font::load("assets/fonts/Vazir.ttf")?;
+    let font = Font::load("assets/fonts/Vazir.ttf")?;
 
     println!("Font loaded!");
     println!("Units per EM: {}", font.units_per_em());
@@ -437,4 +437,167 @@ canvas.draw_text(
     let mut input = String::new();
     std::io::stdin().read_line(&mut input)?;
     Ok(())
+}*/
+
+mod models;
+mod backend;
+mod renderer;
+mod engine;
+
+use std::time::Instant;
+
+use drm::Device;
+use rand::RngExt;
+
+use backend::drm::{
+    device::DrmCard,
+    discovery::discover,
+};
+
+use engine::Engine;
+use renderer::color::Color;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let card = DrmCard::open("/dev/dri/card0")?;
+
+    card.set_client_capability(
+        drm::ClientCapability::UniversalPlanes,
+        true,
+    )?;
+
+    card.set_client_capability(
+        drm::ClientCapability::Atomic,
+        true,
+    )?;
+
+    let info = discover(&card)?;
+
+    let pipeline =
+        backend::drm::pipeline_selector::selecting(&info)?;
+
+    let width = 1280;
+    let height = 800;
+
+    let mut engine =
+        Engine::new(card, &pipeline, width, height)?;
+
+    let mut rng = rand::rng();
+
+    let mut frames = 0u64;
+    let mut last_report = Instant::now();
+
+    let mut clear_ms = 0.0;
+    let mut rect_ms = 0.0;
+    let mut circle_ms = 0.0;
+    let mut line_ms = 0.0;
+    let mut present_ms = 0.0;
+
+    println!("Engine initialized.");
+    println!("Resolution: {}x{}", width, height);
+    println!("Stress Test: 30,000 primitives/frame");
+
+    loop {
+        let mut canvas = engine.canvas_mut();
+
+        // CLEAR
+        let start = Instant::now();
+
+        canvas.clear(Color::new(5, 5, 10, 255));
+
+        clear_ms += start.elapsed().as_secs_f64() * 1000.0;
+
+        // RECTANGLES
+        let start = Instant::now();
+
+        for _ in 0..10_000 {
+            canvas.fill_rect(
+                rng.random_range(0..width as i32),
+                rng.random_range(0..height as i32),
+                rng.random_range(10..200),
+                rng.random_range(10..150),
+                Color::new(
+                    rng.random_range(0..=255),
+                    rng.random_range(0..=255),
+                    rng.random_range(0..=255),
+                    255,
+                ),
+            );
+        }
+
+        rect_ms += start.elapsed().as_secs_f64() * 1000.0;
+
+        // CIRCLES
+        let start = Instant::now();
+
+        for _ in 0..5_000 {
+            canvas.fill_circle(
+                rng.random_range(0..width as i32),
+                rng.random_range(0..height as i32),
+                rng.random_range(5..60),
+                Color::new(
+                    rng.random_range(0..=255),
+                    rng.random_range(0..=255),
+                    rng.random_range(0..=255),
+                    255,
+                ),
+            );
+        }
+
+        circle_ms += start.elapsed().as_secs_f64() * 1000.0;
+
+        // LINES
+        let start = Instant::now();
+
+        for _ in 0..15_000 {
+            canvas.draw_line(
+                rng.random_range(0..width as i32),
+                rng.random_range(0..height as i32),
+                rng.random_range(0..width as i32),
+                rng.random_range(0..height as i32),
+                Color::new(
+                    rng.random_range(0..=255),
+                    rng.random_range(0..=255),
+                    rng.random_range(0..=255),
+                    255,
+                ),
+            );
+        }
+
+        line_ms += start.elapsed().as_secs_f64() * 1000.0;
+
+        // AUTO PRESENT
+        let start = Instant::now();
+
+        drop(canvas);
+
+        present_ms += start.elapsed().as_secs_f64() * 1000.0;
+
+        frames += 1;
+
+        let elapsed = last_report.elapsed().as_secs_f64();
+
+        if elapsed >= 1.0 {
+            let count = frames as f64;
+
+            println!("----------------------------------");
+            println!("FPS         : {:.2}", count / elapsed);
+            println!("Frame Time  : {:.2} ms", elapsed * 1000.0 / count);
+            println!("Clear       : {:.2} ms", clear_ms / count);
+            println!("Rectangles  : {:.2} ms", rect_ms / count);
+            println!("Circles     : {:.2} ms", circle_ms / count);
+            println!("Lines       : {:.2} ms", line_ms / count);
+            println!("Present     : {:.2} ms", present_ms / count);
+            println!("Draw/sec    : {:.0}", count * 30_000.0 / elapsed);
+            println!("----------------------------------");
+
+            frames = 0;
+            clear_ms = 0.0;
+            rect_ms = 0.0;
+            circle_ms = 0.0;
+            line_ms = 0.0;
+            present_ms = 0.0;
+
+            last_report = Instant::now();
+        }
+    }
 }

@@ -12,7 +12,7 @@ use std::num::NonZeroU32;
 
 pub struct Presenter {
     card: DrmCard,
-
+    buffers_synced: bool,
     buffer_a: control::dumbbuffer::DumbBuffer,
     buffer_b: control::dumbbuffer::DumbBuffer,
 
@@ -66,12 +66,11 @@ impl Presenter {
 
             width,
             height,
-
+            buffers_synced: false,
             next_buffer: false,
         })
     }
-
-    fn upload_regions(
+fn upload_regions(
     card: &DrmCard,
     width: u32,
     height: u32,
@@ -81,39 +80,68 @@ impl Presenter {
 ) -> Result<(), Box<dyn std::error::Error>> {
 
     if canvas.width() != width || canvas.height() != height {
-        return Err("Canvas dimensions do not match Presenter".into());
+        return Err(
+            "Canvas dimensions do not match Presenter".into()
+        );
     }
 
-    let pitch = buffer.pitch() as usize;
+    let pitch: usize = buffer.pitch() as usize;
+    let stride: usize = width as usize;
 
     let mut mapping = card.map_dumb_buffer(buffer)?;
     let pixels = mapping.as_mut();
 
+    let source = canvas.pixels();
+
     for rect in regions {
-        let end_x = rect.x.checked_add(rect.width)
+
+        let end_x = rect.x
+            .checked_add(rect.width)
             .ok_or("Invalid dirty rectangle")?;
 
-        let end_y = rect.y.checked_add(rect.height)
+        let end_y = rect.y
+            .checked_add(rect.height)
             .ok_or("Invalid dirty rectangle")?;
 
-        if rect.width == 0 || rect.height == 0 ||
-            end_x > width || end_y > height {
-            return Err("Dirty rectangle is outside Canvas".into());
+        if rect.width == 0
+            || rect.height == 0
+            || end_x > width
+            || end_y > height
+        {
+            return Err(
+                "Dirty rectangle is outside Canvas".into()
+            );
         }
 
-        for y in rect.y..end_y {
-            for x in rect.x..end_x {
+        // Convert once before entering the loop
+        let x: usize = rect.x as usize;
+        let y_start: usize = rect.y as usize;
+        let y_end: usize = end_y as usize;
+        let rect_width: usize = rect.width as usize;
+        let row_bytes: usize = rect_width * 4;
 
-                let color = canvas.pixels()[
-                    y as usize * width as usize + x as usize
-                ];
+        for y in y_start..y_end {
 
-                let offset = y as usize * pitch + x as usize * 4;
+            let src_start = y * stride + x;
+            let src_end = src_start + rect_width;
 
-                pixels[offset] = color.b;
-                pixels[offset + 1] = color.g;
-                pixels[offset + 2] = color.r;
-                pixels[offset + 3] = 0;
+            let dst_start = y * pitch + x * 4;
+            let dst_end = dst_start + row_bytes;
+
+            let src_row = &source[src_start..src_end];
+
+            let dst_row = &mut pixels[dst_start..dst_end];
+
+            for (color, pixel) in src_row
+                .iter()
+                .zip(dst_row.chunks_exact_mut(4))
+            {
+                pixel.copy_from_slice(&[
+                    color.b,
+                    color.g,
+                    color.r,
+                    0,
+                ]);
             }
         }
     }
@@ -166,72 +194,83 @@ fn upload(
         return Ok(());
     }
 
-    if !self.next_buffer {
+    let full_frame = regions.iter().any(|r| {
+        r.x == 0
+            && r.y == 0
+            && r.width == self.width
+            && r.height == self.height
+    });
 
-        // Update inactive buffer A
-        Self::upload_regions(
-            &self.card,
-            self.width,
-            self.height,
-            &mut self.buffer_a,
-            canvas,
-            regions,
-        )?;
+    let was_synced = self.buffers_synced;
 
-        // Display A
-        commit_primary_plane(
-            &self.card,
-            self.plane,
-            self.crtc,
-            self.framebuffer_a,
-            self.width,
-            self.height,
-        )?;
+    let full_region = [DirtyRect {
+        x: 0,
+        y: 0,
+        width: self.width,
+        height: self.height,
+    }];
 
-        // Synchronize B
-        Self::upload_regions(
-            &self.card,
-            self.width,
-            self.height,
-            &mut self.buffer_b,
-            canvas,
-            regions,
-        )?;
-
+    let upload_regions = if full_frame || !was_synced {
+        &full_region[..]
     } else {
+        regions
+    };
 
-        // Update inactive buffer B
-        Self::upload_regions(
-            &self.card,
-            self.width,
-            self.height,
-            &mut self.buffer_b,
-            canvas,
-            regions,
-        )?;
+    let (back_buffer, framebuffer, old_buffer) =
+        if !self.next_buffer {
+            (
+                &mut self.buffer_a,
+                self.framebuffer_a,
+                &mut self.buffer_b,
+            )
+        } else {
+            (
+                &mut self.buffer_b,
+                self.framebuffer_b,
+                &mut self.buffer_a,
+            )
+        };
 
-        // Display B
-        commit_primary_plane(
-            &self.card,
-            self.plane,
-            self.crtc,
-            self.framebuffer_b,
-            self.width,
-            self.height,
-        )?;
+    self.buffers_synced = false;
 
-        // Synchronize A
-        Self::upload_regions(
-            &self.card,
-            self.width,
-            self.height,
-            &mut self.buffer_a,
-            canvas,
-            regions,
-        )?;
-    }
+    Self::upload_regions(
+        &self.card,
+        self.width,
+        self.height,
+        back_buffer,
+        canvas,
+        upload_regions,
+    )?;
+
+    commit_primary_plane(
+        &self.card,
+        self.plane,
+        self.crtc,
+        framebuffer,
+        self.width,
+        self.height,
+    )?;
 
     self.next_buffer = !self.next_buffer;
+
+    // Full-frame rendering:
+    // No need to synchronize the old buffer.
+    if full_frame {
+        return Ok(());
+    }
+
+    // Partial rendering:
+    // Keep both buffers synchronized.
+    Self::upload_regions(
+        &self.card,
+        self.width,
+        self.height,
+        old_buffer,
+        canvas,
+        upload_regions,
+    )?;
+
+    self.buffers_synced = true;
 
     Ok(())
 }

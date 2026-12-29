@@ -1106,7 +1106,7 @@ where
 // ============================================================
 // DRAWING API
 // ============================================================
-
+/*
 pub fn fill_rect(
     &mut self,
     x: i32,
@@ -1150,7 +1150,64 @@ pub fn draw_rect(
         }
     });
 }
+*/
+pub fn fill_rect(
+    &mut self,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    color: Color,
+) {
+    if width <= 0 || height <= 0 {
+        return;
+    }
 
+    let mut left = (x as i64).max(0);
+    let mut top = (y as i64).max(0);
+
+    let mut right = (x as i64 + width as i64)
+        .min(self.width as i64);
+
+    let mut bottom = (y as i64 + height as i64)
+        .min(self.height as i64);
+
+    if let Some(clip) = self.clip {
+        left = left.max(clip.x as i64);
+        top = top.max(clip.y as i64);
+
+        right = right.min(
+            clip.x as i64 + clip.width as i64
+        );
+
+        bottom = bottom.min(
+            clip.y as i64 + clip.height as i64
+        );
+    }
+
+    if left >= right || top >= bottom {
+        return;
+    }
+
+    let stride = self.width as usize;
+    let left = left as usize;
+    let right = right as usize;
+
+    for py in top as usize..bottom as usize {
+        let offset = py * stride;
+
+        self.pixels[
+            offset + left..offset + right
+        ].fill(color);
+    }
+
+    self.mark_dirty(
+        left as u32,
+        top as u32,
+        (right - left) as u32,
+        (bottom - top) as u32,
+    );
+}
 pub fn draw_line(
     &mut self,
     x0: i32,
@@ -1172,7 +1229,53 @@ pub fn draw_line(
         super::shapes::draw_line(canvas, x0, y0, x1, y1, color);
     });
 }
+#[inline]
+pub(crate) fn fill_span(
+    &mut self,
+    y: i64,
+    x0: i64,
+    x1: i64,
+    color: Color,
+) {
+    if y < 0 || y >= self.height as i64 {
+        return;
+    }
 
+    let mut left = x0.max(0);
+    let mut right = x1.min(self.width as i64);
+
+    if let Some(clip) = self.clip {
+        if y < clip.y as i64
+            || y >= clip.y as i64 + clip.height as i64
+        {
+            return;
+        }
+
+        left = left.max(clip.x as i64);
+
+        right = right.min(
+            clip.x as i64 + clip.width as i64
+        );
+    }
+
+    if left >= right {
+        return;
+    }
+
+    let offset = y as usize * self.width as usize;
+
+    self.pixels[
+        offset + left as usize..
+        offset + right as usize
+    ].fill(color);
+
+    self.mark_dirty(
+        left as u32,
+        y as u32,
+        (right - left) as u32,
+        1,
+    );
+}
 pub fn fill_circle(
     &mut self,
     cx: i32,
@@ -1249,7 +1352,17 @@ pub fn draw_circle(
     };
 
     let mut i = 0;
+    if self.dirty_regions.len() == 1 {
+    let region = self.dirty_regions[0];
 
+    if region.x == 0
+        && region.y == 0
+        && region.width == self.width
+        && region.height == self.height
+    {
+        return;
+    }
+}
     while i < self.dirty_regions.len() {
         let current = self.dirty_regions[i];
 
@@ -1353,6 +1466,10 @@ pub fn draw_circle(
 }
 
    pub fn blend_pixel(&mut self, x: i32, y: i32, source: Color) {
+   if source.a == 255 {
+    self.set_pixel(x, y, source);
+    return;
+}
     if x < 0 || y < 0 {
         return;
     }
