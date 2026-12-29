@@ -1,8 +1,19 @@
 use super::color::Color;
 use super::Image;
 use super::surface::Surface;
-use super::text::{draw_shaped_text, layout_text, Font};
+use super::text::TextDirection;
+use super::text::{
+    draw_shaped_text,
+    draw_shaped_text_with_collection,
+    layout_text,
+    layout_text_with_collection,
+    Font,
+    FontCollection,
+};
+use crate::renderer::text::shape_text_with_collection;
 use super::transform::Transform2D;
+use crate::renderer::text::TextLayout;
+
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DirtyRect {
@@ -39,6 +50,71 @@ impl Canvas {
 ],
         }
     }
+    pub fn layout_text_with_collection(
+    fonts: &FontCollection,
+    text: &str,
+    size: f32,
+    max_width: Option<f32>,
+) -> TextLayout {
+    let line_height = size * 1.4;
+
+    let mut lines = Vec::new();
+    let mut current_line = String::new();
+
+    for word in text.split_whitespace() {
+        let candidate = if current_line.is_empty() {
+            word.to_string()
+        } else {
+            format!("{} {}", current_line, word)
+        };
+
+        let shaped = shape_text_with_collection(
+            fonts,
+            &candidate,
+            size,
+            TextDirection::Auto,
+        );
+
+        if let Some(limit) = max_width {
+            if shaped.width > limit && !current_line.is_empty() {
+                lines.push(shape_text_with_collection(
+                    fonts,
+                    &current_line,
+                    size,
+                    TextDirection::Auto,
+                ));
+
+                current_line = word.to_string();
+                continue;
+            }
+        }
+
+        current_line = candidate;
+    }
+
+    if !current_line.is_empty() {
+        lines.push(shape_text_with_collection(
+            fonts,
+            &current_line,
+            size,
+            TextDirection::Auto,
+        ));
+    }
+
+    let width = lines
+        .iter()
+        .map(|line| line.width)
+        .fold(0.0_f32, f32::max);
+
+    let height = lines.len() as f32 * line_height;
+
+    TextLayout {
+        lines,
+        width,
+        height,
+        line_height,
+    }
+}
     
 
 pub fn draw_text(

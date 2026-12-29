@@ -67,4 +67,7 @@ impl Font {
     pub(crate) fn rasterizer(&self) -> &FontdueFont {
         &self.rasterizer
     }
+    pub fn supports_character(&self, character: char) -> bool {
+    self.glyph_index(character).is_some()
+}
 }
