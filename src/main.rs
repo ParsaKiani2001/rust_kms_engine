@@ -3,6 +3,7 @@ mod models;
 mod backend;
 mod renderer;
 mod engine;
+mod gpu_desktop;
 
 use drm::Device;
 use rand::RngExt;
@@ -35,7 +36,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let width = 1280;
     let height = 800;
-
+if std::env::var_os("KMS_GPU").is_some() {
+    return backend::gpu::GpuRenderer::run(
+        &card,
+        &pipeline,
+        width,
+        height,
+        move |batch, time| {
+            gpu_desktop::draw(
+                batch,
+                time,
+                width as f32,
+                height as f32,
+            );
+        },
+    );
+}
     let engine = Engine::new(
         card,
         &pipeline,
@@ -50,6 +66,7 @@ if std::env::var_os("KMS_DESKTOP").is_some() {
         desktop.draw(frame.canvas_mut());
     });
 }
+
     engine.run(move |canvas| {
         let mut rng = rand::rng();
 
