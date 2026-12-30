@@ -1,7 +1,24 @@
-
+use std::sync::LazyLock;
 use super::canvas::Canvas;
 use super::color::Color;
 
+const MAX_CACHED_RADIUS: usize = 64;
+
+static CIRCLE_CACHE: LazyLock<Vec<Vec<i32>>> =
+    LazyLock::new(|| {
+        (0..=MAX_CACHED_RADIUS)
+            .map(|radius| {
+                let r = radius as i64;
+
+                (0..=r)
+                    .map(|y| {
+                        ((r * r - y * y) as f64)
+                            .sqrt() as i32
+                    })
+                    .collect()
+            })
+            .collect()
+    });
 // ============================================================
 // POINT
 // ============================================================
@@ -342,22 +359,49 @@ pub fn draw_filled_circle(
     }
 
     let r = radius as i64;
-    let r2 = r * r;
+    let cx = cx as i64;
+    let cy = cy as i64;
 
-    let start_y = (-r).max(-(cy as i64));
+    let start_y = (-r).max(-cy);
 
     let end_y = r.min(
-        canvas.height() as i64 - 1 - cy as i64
+        canvas.height() as i64 - 1 - cy
     );
 
+    if start_y > end_y {
+        return;
+    }
+
+    // Cached circles
+    if radius as usize <= MAX_CACHED_RADIUS {
+        let cache = &CIRCLE_CACHE[radius as usize];
+
+        for y in start_y..=end_y {
+            let extent =
+                cache[y.unsigned_abs() as usize] as i64;
+
+            canvas.fill_span(
+                cy + y,
+                cx - extent,
+                cx + extent + 1,
+                color,
+            );
+        }
+
+        return;
+    }
+
+    // Large circles
+    let r2 = r * r;
+
     for y in start_y..=end_y {
-        let extent = ((r2 - y * y) as f64)
-            .sqrt() as i64;
+        let extent =
+            ((r2 - y * y) as f64).sqrt() as i64;
 
         canvas.fill_span(
-            cy as i64 + y,
-            cx as i64 - extent,
-            cx as i64 + extent + 1,
+            cy + y,
+            cx - extent,
+            cx + extent + 1,
             color,
         );
     }

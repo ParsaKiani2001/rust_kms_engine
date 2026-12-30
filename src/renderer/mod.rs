@@ -6,7 +6,10 @@ pub mod transform;
 pub mod surface;
 pub mod image;
 pub mod text;
-
+pub mod render_queue;
+pub mod line_renderer;
+pub mod pipeline;
+pub mod simd;
 pub use text::Font;
 pub use image::Image;
 pub use color::Color;

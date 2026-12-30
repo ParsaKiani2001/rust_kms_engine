@@ -1,6 +1,8 @@
 use super::color::Color;
+use super::simd::SimdFill;
 use super::Image;
 use super::surface::Surface;
+use super::line_renderer::LineRenderer;
 use super::text::TextDirection;
 use super::text::{
     draw_shaped_text,
@@ -115,7 +117,181 @@ impl Canvas {
         line_height,
     }
 }
-    
+#[inline]
+pub fn blend_span(
+    &mut self,
+    y: i32,
+    x0: i32,
+    x1: i32,
+    color: Color,
+) {
+    if color.a == 0
+        || y < 0
+        || y as u32 >= self.height
+    {
+        return;
+    }
+
+    let mut left = (x0 as i64).max(0);
+
+    let mut right =
+        (x1 as i64).min(self.width as i64);
+
+    if let Some(clip) = self.clip {
+        if (y as i64) < clip.y as i64
+            || y as i64 >=
+                clip.y as i64 + clip.height as i64
+        {
+            return;
+        }
+
+        left = left.max(clip.x as i64);
+
+        right = right.min(
+            clip.x as i64 + clip.width as i64
+        );
+    }
+
+    if left >= right {
+        return;
+    }
+
+    let offset =
+        y as usize * self.width as usize;
+
+    let start = offset + left as usize;
+    let end = offset + right as usize;
+
+    if color.a == 255 {
+        self.pixels[start..end].simd_fill(color);
+    } else if self.pixels[start..end]
+        .iter()
+        .all(|p| p.a == 255)
+    {
+        super::simd::blend::blend_opaque(
+            &mut self.pixels[start..end],
+            color,
+        );
+    } else {
+        // Preserve the existing alpha calculation
+        // for non-opaque destinations.
+        for x in left..right {
+            self.blend_pixel(x as i32, y, color);
+        }
+
+        return;
+    }
+
+    self.mark_dirty(
+        left as u32,
+        y as u32,
+        (right - left) as u32,
+        1,
+    );
+}
+
+pub fn blend_rect(
+    &mut self,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    color: Color,
+) {
+    if width <= 0
+        || height <= 0
+        || color.a == 0
+    {
+        return;
+    }
+
+    if color.a == 255 {
+        self.fill_rect(
+            x, y,
+            width, height,
+            color,
+        );
+
+        return;
+    }
+
+    let top = y.max(0);
+
+    let bottom = y
+        .saturating_add(height)
+        .min(self.height.min(i32::MAX as u32) as i32);
+
+    let right = x.saturating_add(width);
+
+    if top >= bottom {
+        return;
+    }
+
+    self.draw_batch(
+        x,
+        y,
+        width,
+        height,
+        |canvas| {
+            for py in top..bottom {
+                canvas.blend_span(
+                    py,
+                    x,
+                    right,
+                    color,
+                );
+            }
+        },
+    );
+}
+    pub fn flush_lines(
+    &mut self,
+    renderer: &mut LineRenderer,
+) {
+    if renderer.commands().is_empty() {
+        return;
+    }
+
+    let fallback = self.clip.is_some()
+        || renderer.commands().iter().any(|line| {
+            line.x0 < 0
+                || line.y0 < 0
+                || line.x1 < 0
+                || line.y1 < 0
+                || line.x0 as u32 >= self.width
+                || line.x1 as u32 >= self.width
+                || line.y0 as u32 >= self.height
+                || line.y1 as u32 >= self.height
+        });
+
+    if fallback {
+        for line in renderer.commands() {
+            self.draw_line(
+                line.x0,
+                line.y0,
+                line.x1,
+                line.y1,
+                line.color,
+            );
+        }
+
+        renderer.clear();
+        return;
+    }
+
+    renderer.render(
+        &mut self.pixels,
+        self.width as usize,
+        self.height as usize,
+    );
+
+    self.mark_dirty(
+        0,
+        0,
+        self.width,
+        self.height,
+    );
+}
 
 pub fn draw_text(
     &mut self,
@@ -1197,8 +1373,8 @@ pub fn fill_rect(
         let offset = py * stride;
 
         self.pixels[
-            offset + left..offset + right
-        ].fill(color);
+    offset + left..offset + right
+].simd_fill(color);
     }
 
     self.mark_dirty(
@@ -1208,6 +1384,51 @@ pub fn fill_rect(
         (bottom - top) as u32,
     );
 }
+#[inline]
+fn draw_line_fast(
+    &mut self,
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+    color: Color,
+) {
+    let stride = self.width as usize;
+
+    let mut x = x0;
+    let mut y = y0;
+
+    let dx = (x1 as i64 - x0 as i64).abs();
+    let dy = (y1 as i64 - y0 as i64).abs();
+
+    let sx = if x0 < x1 { 1 } else { -1 };
+    let sy = if y0 < y1 { 1 } else { -1 };
+
+    let mut err = dx - dy;
+
+    loop {
+        self.pixels[
+            y as usize * stride + x as usize
+        ] = color;
+
+        if x == x1 && y == y1 {
+            break;
+        }
+
+        let e2 = err * 2;
+
+        if e2 > -dy {
+            err -= dy;
+            x += sx;
+        }
+
+        if e2 < dx {
+            err += dx;
+            y += sy;
+        }
+    }
+}
+
 pub fn draw_line(
     &mut self,
     x0: i32,
@@ -1225,10 +1446,107 @@ pub fn draw_line(
     let height = (y0.max(y1) as i64 - top as i64 + 1)
         .min(i32::MAX as i64) as i32;
 
-    self.draw_batch(left, top, width, height, |canvas| {
-        super::shapes::draw_line(canvas, x0, y0, x1, y1, color);
-    });
+    // Fallback for clipping and out-of-bounds lines
+    if self.clip.is_some()
+        || x0 < 0
+        || y0 < 0
+        || x1 < 0
+        || y1 < 0
+        || x0 as u32 >= self.width
+        || x1 as u32 >= self.width
+        || y0 as u32 >= self.height
+        || y1 as u32 >= self.height
+    {
+        self.draw_batch(
+            left,
+            top,
+            width,
+            height,
+            |canvas| {
+                super::shapes::draw_line(
+                    canvas,
+                    x0, y0,
+                    x1, y1,
+                    color,
+                );
+            },
+        );
+
+        return;
+    }
+
+    let stride = self.width as isize;
+
+    // Horizontal line
+    if y0 == y1 {
+        let start = y0 as usize * self.width as usize
+            + left as usize;
+
+        self.pixels[
+    start..start + width as usize
+].simd_fill(color);
+
+    // Vertical line
+    } else if x0 == x1 {
+        let mut index = top as usize
+            * self.width as usize
+            + x0 as usize;
+
+        for _ in 0..height {
+            self.pixels[index] = color;
+            index += self.width as usize;
+        }
+
+    // General line
+    } else {
+        let dx = (x1 as i64 - x0 as i64).abs();
+        let dy = (y1 as i64 - y0 as i64).abs();
+
+        let sx: isize = if x0 < x1 { 1 } else { -1 };
+
+        let sy: isize = if y0 < y1 {
+            stride
+        } else {
+            -stride
+        };
+
+        let mut index =
+            y0 as isize * stride + x0 as isize;
+
+        let end =
+            y1 as isize * stride + x1 as isize;
+
+        let mut error = dx - dy;
+
+        loop {
+            self.pixels[index as usize] = color;
+
+            if index == end {
+                break;
+            }
+
+            let e2 = error * 2;
+
+            if e2 > -dy {
+                error -= dy;
+                index += sx;
+            }
+
+            if e2 < dx {
+                error += dx;
+                index += sy;
+            }
+        }
+    }
+
+    self.mark_dirty(
+        left as u32,
+        top as u32,
+        width as u32,
+        height as u32,
+    );
 }
+
 #[inline]
 pub(crate) fn fill_span(
     &mut self,
@@ -1265,9 +1583,9 @@ pub(crate) fn fill_span(
     let offset = y as usize * self.width as usize;
 
     self.pixels[
-        offset + left as usize..
-        offset + right as usize
-    ].fill(color);
+    offset + left as usize..
+    offset + right as usize
+].simd_fill(color);
 
     self.mark_dirty(
         left as u32,
@@ -1421,7 +1739,7 @@ pub fn draw_circle(
         return;
     }
 
-    self.pixels.fill(color);
+    self.pixels.simd_fill(color);
 
     self.dirty_regions.clear();
 
@@ -1554,4 +1872,58 @@ pub fn draw_circle(
 
     Some(result)
 }
+}
+
+#[cfg(test)]
+mod alpha_tests {
+    use super::*;
+
+    #[test]
+    fn alpha_matches_blend_pixel() {
+        let mut reference = Canvas::new(73, 1);
+        let mut optimized = Canvas::new(73, 1);
+
+        for alpha in 0..=255u8 {
+            for x in 0..73 {
+                let c = Color::new(
+                    (x * 3) as u8,
+                    (x * 7) as u8,
+                    (x * 13) as u8,
+                    255,
+                );
+
+                reference.set_pixel(x, 0, c);
+                optimized.set_pixel(x, 0, c);
+            }
+
+            let source = Color::new(
+                217,
+                43,
+                158,
+                alpha,
+            );
+
+            for x in 1..72 {
+                reference.blend_pixel(
+                    x,
+                    0,
+                    source,
+                );
+            }
+
+            optimized.blend_span(
+                0,
+                1,
+                72,
+                source,
+            );
+
+            assert_eq!(
+                reference.pixels(),
+                optimized.pixels(),
+                "Alpha mismatch at {}",
+                alpha
+            );
+        }
+    }
 }

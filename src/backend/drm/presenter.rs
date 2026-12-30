@@ -4,17 +4,36 @@ use drm::control::{self, Device as ControlDevice};
 use crate::renderer::canvas::{Canvas, DirtyRect};
 use crate::backend::drm::device::DrmCard;
 use crate::models::pipeline::DisplayPipeline;
+use ouroboros::self_referencing;
 
+use drm::control::dumbbuffer::{
+    DumbBuffer,
+    DumbMapping,
+};
 use super::buffer::create_buffer;
-use super::atomic::commit_primary_plane;
+use super::atomic::{
+    commit_primary_plane,
+    PlaneProperties,
+};
 
 use std::num::NonZeroU32;
+#[self_referencing]
+struct MappedBuffer {
+    pitch: usize,
 
+    buffer: DumbBuffer,
+
+    #[borrows(mut buffer)]
+    #[not_covariant]
+    mapping: DumbMapping<'this>,
+}
 pub struct Presenter {
     card: DrmCard,
+    plane_properties: PlaneProperties,
+    initialized: bool,
     buffers_synced: bool,
-    buffer_a: control::dumbbuffer::DumbBuffer,
-    buffer_b: control::dumbbuffer::DumbBuffer,
+    buffer_a: MappedBuffer,
+    buffer_b: MappedBuffer,
 
     framebuffer_a: control::framebuffer::Handle,
     framebuffer_b: control::framebuffer::Handle,
@@ -41,7 +60,17 @@ impl Presenter {
 
         let framebuffer_a = card.add_framebuffer(&buffer_a, 24, 32)?;
         let framebuffer_b = card.add_framebuffer(&buffer_b, 24, 32)?;
+let buffer_a = MappedBuffer::try_new(
+    buffer_a.pitch() as usize,
+    buffer_a,
+    |buffer| card.map_dumb_buffer(buffer),
+)?;
 
+let buffer_b = MappedBuffer::try_new(
+    buffer_b.pitch() as usize,
+    buffer_b,
+    |buffer| card.map_dumb_buffer(buffer),
+)?;
         let plane = control::plane::Handle::from(
             NonZeroU32::new(pipeline.primary_plane_id)
                 .ok_or("Invalid plane ID")?
@@ -51,104 +80,121 @@ impl Presenter {
             NonZeroU32::new(pipeline.crtc_id)
                 .ok_or("Invalid CRTC ID")?
         );
+        let plane_properties = PlaneProperties::new(
+    &card,
+    plane,
+)?;
 
         Ok(Self {
-            card,
+             card,
+    plane_properties,
+    initialized: false,
 
-            buffer_a,
-            buffer_b,
+    buffer_a,
+    buffer_b,
 
-            framebuffer_a,
-            framebuffer_b,
+    framebuffer_a,
+    framebuffer_b,
 
-            plane,
-            crtc,
+    plane,
+    crtc,
 
-            width,
-            height,
-            buffers_synced: false,
-            next_buffer: false,
+    width,
+    height,
+
+    buffers_synced: false,
+    next_buffer: false,
         })
     }
 fn upload_regions(
-    card: &DrmCard,
+    _card: &DrmCard,
     width: u32,
     height: u32,
-    buffer: &mut control::dumbbuffer::DumbBuffer,
+    buffer: &mut MappedBuffer,
     canvas: &Canvas,
     regions: &[DirtyRect],
 ) -> Result<(), Box<dyn std::error::Error>> {
 
-    if canvas.width() != width || canvas.height() != height {
+    if canvas.width() != width
+        || canvas.height() != height
+    {
         return Err(
             "Canvas dimensions do not match Presenter".into()
         );
     }
 
-    let pitch: usize = buffer.pitch() as usize;
-    let stride: usize = width as usize;
+    let pitch = *buffer.borrow_pitch();
+    let stride = width as usize * 4;
 
-    let mut mapping = card.map_dumb_buffer(buffer)?;
-    let pixels = mapping.as_mut();
+    let source: &[u8] =
+        bytemuck::cast_slice(canvas.pixels());
 
-    let source = canvas.pixels();
+    buffer.with_mapping_mut(
+        |mapping| -> Result<(), Box<dyn std::error::Error>> {
 
-    for rect in regions {
+            let pixels: &mut [u8] = mapping.as_mut();
 
-        let end_x = rect.x
-            .checked_add(rect.width)
-            .ok_or("Invalid dirty rectangle")?;
-
-        let end_y = rect.y
-            .checked_add(rect.height)
-            .ok_or("Invalid dirty rectangle")?;
-
-        if rect.width == 0
-            || rect.height == 0
-            || end_x > width
-            || end_y > height
-        {
-            return Err(
-                "Dirty rectangle is outside Canvas".into()
-            );
-        }
-
-        // Convert once before entering the loop
-        let x: usize = rect.x as usize;
-        let y_start: usize = rect.y as usize;
-        let y_end: usize = end_y as usize;
-        let rect_width: usize = rect.width as usize;
-        let row_bytes: usize = rect_width * 4;
-
-        for y in y_start..y_end {
-
-            let src_start = y * stride + x;
-            let src_end = src_start + rect_width;
-
-            let dst_start = y * pitch + x * 4;
-            let dst_end = dst_start + row_bytes;
-
-            let src_row = &source[src_start..src_end];
-
-            let dst_row = &mut pixels[dst_start..dst_end];
-
-            for (color, pixel) in src_row
-                .iter()
-                .zip(dst_row.chunks_exact_mut(4))
+            if pitch < stride
+                || pixels.len() < pitch * height as usize
             {
-                pixel.copy_from_slice(&[
-                    color.b,
-                    color.g,
-                    color.r,
-                    0,
-                ]);
+                return Err(
+                    "Invalid DRM buffer size".into()
+                );
             }
-        }
-    }
 
-    Ok(())
+            for rect in regions {
+
+                let end_x = rect.x
+                    .checked_add(rect.width)
+                    .ok_or("Invalid dirty rectangle")?;
+
+                let end_y = rect.y
+                    .checked_add(rect.height)
+                    .ok_or("Invalid dirty rectangle")?;
+
+                if rect.width == 0
+                    || rect.height == 0
+                    || end_x > width
+                    || end_y > height
+                {
+                    return Err(
+                        "Invalid dirty rectangle".into()
+                    );
+                }
+
+                // Full-frame fast path
+                if rect.x == 0
+                    && rect.y == 0
+                    && rect.width == width
+                    && rect.height == height
+                    && pitch == stride
+                {
+                    pixels[..source.len()]
+                        .copy_from_slice(source);
+
+                    continue;
+                }
+
+                // Dirty rectangles and padded buffers
+                let x = rect.x as usize * 4;
+                let row_bytes = rect.width as usize * 4;
+
+                for y in rect.y as usize..end_y as usize {
+
+                    let src = y * stride + x;
+                    let dst = y * pitch + x;
+
+                    pixels[dst..dst + row_bytes]
+                        .copy_from_slice(
+                            &source[src..src + row_bytes]
+                        );
+                }
+            }
+
+            Ok(())
+        },
+    )
 }
-
 fn upload(
     card: &DrmCard,
     width: u32,
@@ -232,7 +278,6 @@ fn upload(
         };
 
     self.buffers_synced = false;
-
     Self::upload_regions(
         &self.card,
         self.width,
@@ -241,15 +286,19 @@ fn upload(
         canvas,
         upload_regions,
     )?;
-
+  
     commit_primary_plane(
-        &self.card,
-        self.plane,
-        self.crtc,
-        framebuffer,
-        self.width,
-        self.height,
-    )?;
+    &self.card,
+    self.plane,
+    self.crtc,
+    framebuffer,
+    self.width,
+    self.height,
+    &self.plane_properties,
+    self.initialized,
+)?;
+
+self.initialized = true;
 
     self.next_buffer = !self.next_buffer;
 

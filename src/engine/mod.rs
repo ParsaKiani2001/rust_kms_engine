@@ -1,2 +1,2 @@
 pub mod engine;
-pub use engine::{CanvasGuard, Engine};
+pub use engine::{CanvasGuard, Engine,FrameStats};
